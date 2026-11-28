@@ -105,8 +105,22 @@ function get_nkey3(i,j,k;ofst=10^3)
     return i + ofst * j + ofst^2 * k
 end
 
-function get_nkey3_u(i,j,k)::UInt64
-    return (UInt64(i) << 20) + (UInt64(j) << 10) +  UInt64(k)
+"""Pack three nonnegative indices without overlapping their bit fields.
+
+Preserve the original keys for indices below 1024. Larger channel/ket
+indices use three 21-bit fields and a high-bit tag to distinguish formats.
+(Two-body channels exceed 1023 kets from emax=10 on; the plain 10-bit packing
+then maps different (ch,bra,ket) to the same key in the inverse Pandya transform.)
+"""
+@inline function get_nkey3_u(i,j,k)::UInt64
+    if 0 <= i < 1024 && 0 <= j < 1024 && 0 <= k < 1024
+        return (UInt64(i) << 20) + (UInt64(j) << 10) + UInt64(k)
+    end
+    limit = 1 << 21
+    if !(0 <= i < limit && 0 <= j < limit && 0 <= k < limit)
+        throw(ArgumentError("three-index keys require indices in 0:$(limit-1)"))
+    end
+    return (UInt64(1) << 63) | (UInt64(i) << 42) | (UInt64(j) << 21) | UInt64(k)
 end
 
 function get_nkey3_JPT(arr::Vector{Int64})::UInt64

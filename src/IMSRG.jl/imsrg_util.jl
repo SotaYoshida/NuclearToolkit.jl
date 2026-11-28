@@ -196,14 +196,12 @@ end
 returns 2bnorm of the given Operator
 """
 function getNorm2b(Mat2b::Vector{Matrix{Float64}},Chan2b::Vector{chan2b},verbose=false)
-    tnorm = 0.0
-    for ch =1:length(Mat2b)
-        J = Chan2b[ch].J
-        tmp = norm(Mat2b[ch],2)
-        tnorm += (tmp * (2*J+1))^2
-        if verbose; println("ch $ch  tnorm $tnorm");end
-    end 
-    return sqrt(tnorm)
+    parts = zeros(length(Mat2b))
+    Threads.@threads :greedy for ch in eachindex(Mat2b)
+        parts[ch] = (norm(Mat2b[ch],2) * (2*Chan2b[ch].J+1))^2
+    end
+    verbose && foreach(ch->println("ch $ch  tnorm $(sum(view(parts,1:ch)))"),eachindex(parts))
+    return sqrt(foldl(+,parts;init=0.0))
 end 
 """
     calc_Eta_atan!(HFobj::HamiltonianNormalOrdered,IMSRGobj::IMSRGobject,Chan2b::Vector{chan2b},dictMono,norms)
@@ -451,35 +449,14 @@ function prep_PandyaLookup(binfo::basedat,HFobj::HamiltonianNormalOrdered,Chan1b
     Mats_hh = Matrix{Float64}[ ]
     Mats_pp = Matrix{Float64}[ ]
     Mats_ph = Matrix{Float64}[ ]
-    for ch in eachindex(Chan2b)
-        tbc = Chan2b[ch];kets = tbc.kets
-        ppidx = get(HFobj.modelspace.spaces.pp,ch,Int64[]); nhh = length(ppidx) 
-        hhidx = get(HFobj.modelspace.spaces.hh,ch,Int64[]); nhh = length(hhidx) 
-        phidx = get(HFobj.modelspace.spaces.ph,ch,Int64[]); nph = length(phidx) 
-        Mat_pp = zeros(Float64,nhh,nhh);Mat_hh = zeros(Float64,nhh,nhh)
-        Mat_ph =  zeros(Float64,nph,nph)
-        for (i,idx) in enumerate(hhidx) #this is right! pp from hh!
-            a,b = kets[idx]; na = sps[a].occ[1]; nb = sps[b].occ[1]
-            Mat_pp[i,i] = (1-na)*(1-nb)
-        end
-        for (i,idx) in enumerate(hhidx)
-            a,b = kets[idx]; na = sps[a].occ[1]; nb = sps[b].occ[1]
-            Mat_hh[i,i] = na*nb
-        end
-        for (i,idx) in enumerate(phidx)
-            a,b = kets[idx]; na = sps[a].occ[1]; nb = sps[b].occ[1]
-            Mat_ph[i,i] = (1-na)*(1-nb) #+ na *nb
-        end
-        push!(Mats_hh,Mat_hh)
-        push!(Mats_pp,Mat_pp)
-        push!(Mats_ph,Mat_ph)
-    end
+    # These legacy matrix fields stay empty: occupation vectors (vecs_nab,
+    # vecs_nab_bar) are sufficient for the diagonal pp/ph/hh contraction.
 
     ## prep. XYbars for workers
     nchPandya = length(Chan2b_Pandya)
     Zbars = Matrix{Float64}[ ]
     phkets = Vector{Int64}[ ]
-    PhaseMats = Matrix{Float64}[]   
+    PhaseMats = Vector{Float64}[]
     dimmax = 0
     dict_ich_idx_from_ketcc = [ Dict{UInt64,Int64}( ) for ich=1:nchPandya]
     for ich = 1:nchPandya
@@ -488,20 +465,22 @@ function prep_PandyaLookup(binfo::basedat,HFobj::HamiltonianNormalOrdered,Chan1b
         push!(Zbars,zeros(Float64,nKet_cc,2*nKet_cc))
         dimmax = maximum([dimmax,nKet_cc,2*nph_kets])
         push!(phkets,Gethhph(Chan2b_Pandya[ich].kets,sps))
-        push!(PhaseMats, zeros(Float64,nKet_cc,nKet_cc))
         tbc = Chan2b_Pandya[ich]; tkets = tbc.kets
+        # The old dense phase matrix is the outer product of these signs.
+        push!(PhaseMats,[iseven(div(sps[a].j+sps[b].j,2)) ? -1.0 : 1.0 for (a,b) in tkets])
         target = dict_ich_idx_from_ketcc[ich]
         for (idx,ket) in enumerate(tkets)
             tkey = get_nkey2_u(ket[1],ket[2])
             target[tkey] = idx
         end 
     end
-    nthre = Threads.maxthreadid()
+    # Scratch is indexed by worker slot (1:nthreads(:default)), not threadid().
+    nthre = Threads.nthreads(:default)
     dim1b = length(MS.p_sps)
-    copy_1bmat = [ zeros(Float64,dim1b,dim1b) for i=1:2*nthre]
+    copy_1bmat = [ zeros(Float64,dim1b,dim1b) for i=1:2*length(Chan2b)]
     XYbars =  [ [zeros(Float64,dimmax,dimmax),zeros(Float64,dimmax,dimmax)] for i=1:nthre]
     tMat = [ zeros(Float64,2*dimmax,2*dimmax) for i=1:nthre]
-    keys6j = [zeros(Int64,5) for i=1:nthre]
+    keys6j = [zeros(Int64,5) for i=1:Threads.maxthreadid()]
     ## for 221
     mats_nab,mats_nab_bar = prep_nab_bar_matrices(HFobj,Chan2bD)
     ### to prep. 122 util such as intermediate matrix
@@ -509,25 +488,188 @@ function prep_PandyaLookup(binfo::basedat,HFobj::HamiltonianNormalOrdered,Chan1b
 
 
 
-    Pandya3Channels = NTuple{3,Int64}[]
+    bound = max(length(Chan2b),maximum(ch.nkets for ch in Chan2b;init=0))
+    TargetIndex = bound <= typemax(UInt16) ? UInt16 : Int
+    Pandya3Channels = _pandya_targets(numbers_forAddInv,Chan2b,TargetIndex)
     idxdict_nth = Dict{UInt64,Int64}()
-    hermite = true
-    for ich in eachindex(numbers_forAddInv)
-        ch = numbers_forAddInv[ich][1]
-        tbc = Chan2b[ch]; nKets = tbc.nkets
-        tkets = tbc.kets
-        for ibra in eachindex(tkets)
-            ketmin = ifelse(hermite,ibra,ibra+1)
-            for iket = ketmin:nKets
-                push!(Pandya3Channels, (ch,ibra,iket))
-                idxdict_nth[get_nkey3_u(ch,ibra,iket)] = length(Pandya3Channels)
-            end
-        end
-    end   
-    vec_flat = zeros(Float64, length(Pandya3Channels))
+    # The cached inverse transform updates each output directly. Allocate the
+    # old scatter workspace only if the uncached reference path is requested.
+    vec_flat = Float64[]
     return PandyaObject(numbers_Pandya,numbers_forAddInv,Chan2b_Pandya,phkets,copy_1bmat,mats_nab,mats_nab_bar,
                         dict_ich_idx_from_ketcc,XYbars,Zbars,PhaseMats,tMat,dict_ch2ich,keys6j,util122,Mats_hh,Mats_pp,Mats_ph,
-                        vec_flat,idxdict_nth,Pandya3Channels)
+                        vec_flat,idxdict_nth,Pandya3Channels,InversePandyaPlan[],ForwardPandyaPlan[])
+end
+
+function _pandya_targets(numbers,channels,::Type{I}) where {I<:Integer}
+    targets = NTuple{3,I}[]
+    count = sum(channels[row[1]].nkets*(channels[row[1]].nkets+1)÷2 for row in numbers;init=0)
+    sizehint!(targets,count)
+    for row in numbers
+        ch = row[1]
+        n = channels[ch].nkets
+        for i in 1:n, j in i:n
+            push!(targets,(I(ch),I(i),I(j)))
+        end
+    end
+    return targets
+end
+
+# Offsets stay machine-width: the total number of terms can exceed 2^32 even
+# when all channel numbers and within-matrix indices fit in smaller fields.
+_pandya_index_types(nchannels,maxindex) =
+    (nchannels <= typemax(UInt16) ? UInt16 : Int,
+     maxindex <= typemax(UInt32) ? UInt32 : Int)
+
+Base.@propagate_inbounds _pandya_term(plan,n) = _pandya_term(plan.channels,plan.indices,plan.weights,n)
+Base.@propagate_inbounds _pandya_term(ch,idx,w,n) = (ch[n],idx[n],w[n])
+@inline function _pandya_term(ch,idx,w::PackedWeights,n)
+    @inbounds term = w.terms[n]
+    channel = Int((term >> w.channel_shift) & w.channel_mask)
+    index = Int(term & w.index_mask)
+    @inbounds weight = w.values[term >> w.weight_shift]
+    return channel,index,weight
+end
+
+function _pandya_term_builder(nchannels,maxindex,compact)
+    cbits,ibits = ndigits(nchannels;base=2),ndigits(maxindex;base=2)
+    (!compact || cbits+ibits>=64) && return Float64[]
+    PandyaTermBuilder(UInt64[],Float64[],Dict{UInt64,UInt64}(),ibits,ibits+cbits,
+        (UInt64(1)<<cbits)-1,(UInt64(1)<<ibits)-1,Float64[])
+end
+
+function _unpack_pandya_terms!(channels,indices,b::PandyaTermBuilder)
+    n = length(b.terms)
+    resize!(channels,n);resize!(indices,n);resize!(b.fallback,n)
+    @inbounds for i in 1:n
+        term = b.terms[i]
+        channels[i] = (term >> b.channel_shift) & b.channel_mask
+        indices[i] = term & b.index_mask
+        b.fallback[i] = b.values[term >> b.weight_shift]
+    end
+    empty!(b.terms);empty!(b.values);empty!(b.lookup)
+    b.weight_shift = -1
+    return nothing
+end
+
+@inline function _push_pandya_term!(channels,indices,weights::Vector{Float64},ch,idx,w)
+    push!(channels,ch);push!(indices,idx);push!(weights,w)
+    return nothing
+end
+
+function _push_pandya_term!(channels,indices,b::PandyaTermBuilder,ch,idx,w::Float64)
+    if b.weight_shift < 0
+        return _push_pandya_term!(channels,indices,b.fallback,ch,idx,w)
+    end
+    key = reinterpret(UInt64,w)
+    id = get(b.lookup,key,UInt64(0))
+    if id == 0
+        id = UInt64(length(b.values)+1)
+        push!(b.values,w)
+        b.lookup[key] = id
+    end
+    if UInt64(ch)>b.channel_mask || UInt64(idx)>b.index_mask || id>(typemax(UInt64)>>b.weight_shift)
+        _unpack_pandya_terms!(channels,indices,b)
+        return _push_pandya_term!(channels,indices,b.fallback,ch,idx,w)
+    end
+    push!(b.terms,UInt64(idx) | (UInt64(ch)<<b.channel_shift) | (id<<b.weight_shift))
+    return nothing
+end
+
+_finish_pandya_terms(channels,indices,weights::Vector{Float64}) = (channels,indices,weights)
+function _finish_pandya_terms(channels,indices,b::PandyaTermBuilder)
+    if b.weight_shift >= 0
+        dense_bytes = length(b)*(sizeof(eltype(channels))+sizeof(eltype(indices))+8)
+        if 8*length(b)+8*length(b.values) >= dense_bytes
+            _unpack_pandya_terms!(channels,indices,b)
+        end
+    end
+    b.weight_shift < 0 && return channels,indices,b.fallback
+    c = PackedTermField{eltype(channels)}(b.terms,b.channel_shift,b.channel_mask)
+    idx = PackedTermField{eltype(indices)}(b.terms,0,b.index_mask)
+    w = PackedWeights(b.terms,b.values,b.channel_shift,b.weight_shift,b.channel_mask,b.index_mask)
+    return c,idx,w
+end
+
+function prep_forward_pandya(tbc_cc,Chan2bD,HFobj,nph_kets,d6j_lj;compact=true)
+    maxindex = maximum(ch.nkets^2 for ch in Chan2bD.Chan2b;init=0)
+    C,I = _pandya_index_types(length(Chan2bD.Chan2b),maxindex)
+    return prep_forward_pandya(tbc_cc,Chan2bD,HFobj,nph_kets,d6j_lj,C,I;compact=compact)
+end
+
+function prep_forward_pandya(tbc_cc,Chan2bD,HFobj,nph_kets,d6j_lj,::Type{C},::Type{I};compact=true) where {C<:Integer,I<:Integer}
+    maxindex = maximum(ch.nkets^2 for ch in Chan2bD.Chan2b;init=0)
+    weights = _pandya_term_builder(length(Chan2bD.Chan2b),maxindex,compact)
+    return _prep_forward_pandya(tbc_cc,Chan2bD,HFobj,nph_kets,d6j_lj,C,I,weights)
+end
+
+function _prep_forward_pandya(tbc_cc,Chan2bD,HFobj,nph_kets,d6j_lj,::Type{C},::Type{I},weights::W) where {C<:Integer,I<:Integer,W}
+    sps = HFobj.modelspace.sps
+    outputs = NTuple{2,Int}[]
+    offsets = Int[1]
+    channels,indices = C[],I[]
+    normalizations,occupations = Float64[],Float64[]
+    hit_ph = 0
+    for (a0,b0) in tbc_cc.kets
+        sps[a0].occ[1]+sps[b0].occ[1]==0.0 && continue
+        hit_ph += 1
+        for ab_case in 0:1
+            a,b = ab_case==0 ? (a0,b0) : (b0,a0)
+            na,nb = sps[a].occ[1],sps[b].occ[1]
+            ja,jb = sps[a].j,sps[b].j
+            shift = if na!=0.0 && nb==0.0
+                0
+            elseif na==0.0 && nb!=0.0
+                nph_kets
+            else
+                ab_case==0 ? 0 : nph_kets
+            end
+            for (iket,(c,d)) in enumerate(tbc_cc.kets)
+                Tz = sps[a].tz+sps[d].tz
+                Tz==sps[b].tz+sps[c].tz || continue
+                jc,jd = sps[c].j,sps[d].j
+                jmin = max(div(abs(ja-jd),2),div(abs(jc-jb),2))
+                jmax = min(div(ja+jd,2),div(jc+jb,2))
+                same_orbit = Tz!=0 && (b==c || a==d)
+                jmin += same_orbit && isodd(jmin)
+                jmax -= same_orbit && isodd(jmax)
+                jstep = same_orbit ? 2 : 1
+                lookup = Chan2bD.dict_ch_idx_from_ket[div(Tz+2,2)+1]
+                for J in jmin:jstep:jmax
+                    sixj = call_d6j_defbyrun(ja,jb,2*tbc_cc.J,jc,jd,2*J,d6j_lj)
+                    abs(sixj)<1.e-8 && continue
+                    ch,bra = lookup[get_nkey3_ketJ(min(a,d),max(a,d),J)]
+                    ket = lookup[get_nkey3_ketJ(min(c,b),max(c,b),J)][2]
+                    idx = bra+(ket-1)*Chan2bD.Chan2b[ch].nkets
+                    w = -hahat(J)*sixj*flip_phase(a,d,ja,jd,J)*flip_phase(c,b,jc,jb,J)
+                    _push_pandya_term!(channels,indices,weights,ch,idx,w)
+                end
+                # Zero rows are already cleared by the caller.
+                length(weights)+1==offsets[end] && continue
+                push!(outputs,(hit_ph+shift,iket))
+                push!(offsets,length(weights)+1)
+                push!(normalizations,(a==d ? sqrt(2.0) : 1.0)*(c==b ? sqrt(2.0) : 1.0))
+                push!(occupations,na-nb)
+            end
+        end
+    end
+    return ForwardPandyaPlan(outputs,offsets,_finish_pandya_terms(channels,indices,weights)...,normalizations,occupations)
+end
+
+function apply_forward_pandya!(X,Y,Xbar,Ybar,plan::ForwardPandyaPlan)
+    herm = X.hermite[1] ? 1.0 : -1.0
+    @inbounds for row in eachindex(plan.outputs)
+        x,y = 0.0,0.0
+        for n in plan.offsets[row]:plan.offsets[row+1]-1
+            ch,idx,w = _pandya_term(plan,n)
+            x += w*X.twobody[ch][idx]
+            y += w*Y.twobody[ch][idx]
+        end
+        bra,ket = plan.outputs[row]
+        normalization = plan.normalizations[row]
+        Xbar[ket,bra] = herm*(x*normalization)*plan.occupations[row]
+        Ybar[bra,ket] = y*normalization
+    end
+    return nothing
 end
 
 function DoPandyaTransformation(O::Operator,Obar_ph,tbc_cc,Chan2bD,HFobj,nph_kets,d6j_lj,to,orientation="N";def_mode=false)
@@ -697,8 +839,14 @@ function IMSRGflow(binfo::basedat,HFobj::HamiltonianNormalOrdered,IMSRGobj::IMSR
         println("def-by-run d6j_lj done! ", length(keys(d6j_lj)))
     end
     
-    dict_idx_op_to_flatvec, dict_idx_flatvec_to_op, dict_if_idx_for_hdf5 = get_non0omega_idxs(HFobj,nOmega,Chan2b)
-    fvec = get_fvec_from_Op(s, nOmega, dict_idx_op_to_flatvec, dict_idx_flatvec_to_op)
+    # The flat Omega indices are needed only for sampling (Hsample) and restart.
+    if Hsample != 0 || !isempty(restart_from_files)
+        dict_idx_op_to_flatvec, dict_idx_flatvec_to_op, dict_if_idx_for_hdf5 = get_non0omega_idxs(HFobj,nOmega,Chan2b)
+        fvec = get_fvec_from_Op(s, nOmega, dict_idx_op_to_flatvec, dict_idx_flatvec_to_op)
+    else
+        dict_idx_op_to_flatvec = dict_idx_flatvec_to_op = dict_if_idx_for_hdf5 = nothing
+        fvec = Float64[]
+    end
     set_dictMonopole!(dictMono,HFobj,Hs.twobody)
     func_Eta(HFobj,IMSRGobj,Chan2b,dictMono,norms)
 

@@ -102,10 +102,78 @@ struct single_util122
     factor_ja::Matrix{Float64}
 end
 
+struct PackedTermField{I<:Integer} <: AbstractVector{I}
+    terms::Vector{UInt64}
+    shift::Int
+    mask::UInt64
+end
+Base.size(v::PackedTermField) = size(v.terms)
+Base.IndexStyle(::Type{<:PackedTermField}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(v::PackedTermField{I},i::Int) where I = I((v.terms[i] >> v.shift) & v.mask)
+
+struct PackedWeights <: AbstractVector{Float64}
+    terms::Vector{UInt64}
+    values::Vector{Float64}
+    channel_shift::Int
+    weight_shift::Int
+    channel_mask::UInt64
+    index_mask::UInt64
+end
+Base.size(v::PackedWeights) = size(v.terms)
+Base.IndexStyle(::Type{PackedWeights}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(v::PackedWeights,i::Int) = v.values[v.terms[i] >> v.weight_shift]
+
+# Build packed terms directly, avoiding a simultaneous full Float64 weight
+# array. A negative weight_shift marks a lossless fallback to separate arrays.
+mutable struct PandyaTermBuilder
+    terms::Vector{UInt64}
+    values::Vector{Float64}
+    lookup::Dict{UInt64,UInt64}
+    channel_shift::Int
+    weight_shift::Int
+    channel_mask::UInt64
+    index_mask::UInt64
+    fallback::Vector{Float64}
+end
+Base.length(b::PandyaTermBuilder) = b.weight_shift < 0 ? length(b.fallback) : length(b.terms)
+Base.sizehint!(b::PandyaTermBuilder,n::Integer) = (sizehint!(b.terms,n); b)
+
+"""Fixed recoupling indices and coefficients for the inverse Pandya transform.
+
+Two rows per upper-triangular output element hold the direct and exchanged
+contractions. The plan belongs to one model space and is read-only in the flow.
+Channel, matrix and exact coefficient IDs can share a UInt64 term. The vector
+fields then provide read-only views of that storage. Wide or poorly compressing
+tables retain separate arrays. Offsets always retain machine width.
+The rows are evaluated in `order`, grouped by the Zbar column of their first
+term, so that consecutive rows read neighbouring Zbar elements; `values` holds
+the row sums of one transform.
 """
-struct `PandyaObject`, used for Pandya transformation (especially in `comm222ph_ss!`)
-"""
-struct PandyaObject
+struct InversePandyaPlan{C<:AbstractVector{<:Integer},I<:AbstractVector{<:Integer},W<:AbstractVector{Float64}}
+    offsets::Vector{Int}
+    channels::C
+    indices::I
+    weights::W
+    exchange::Vector{Int8}
+    phases::Vector{Float64}
+    norms::Vector{Float64}
+    order::Vector{Int32}
+    values::Vector{Float64}
+end
+
+"""Sparse rows of the forward Pandya transform for one coupled channel."""
+struct ForwardPandyaPlan{C<:AbstractVector{<:Integer},I<:AbstractVector{<:Integer},W<:AbstractVector{Float64}}
+    outputs::Vector{NTuple{2,Int}}
+    offsets::Vector{Int}
+    channels::C
+    indices::I
+    weights::W
+    normalizations::Vector{Float64}
+    occupations::Vector{Float64}
+end
+
+"""Utilities for Pandya transformations and scalar commutators."""
+struct PandyaObject{P,T}
     numbers::Vector{NTuple{4,Int64}}
     numbers_addinv::Vector{NTuple{4,Int64}}
     Chan2b::Vector{chan2b}
@@ -116,7 +184,7 @@ struct PandyaObject
     dict_ich_idx_from_ketcc::Vector{Dict{UInt64,Int64}}
     XYbars::Vector{Vector{Matrix{Float64}}}
     Zbars::Vector{Matrix{Float64}}
-    PhaseMats::Vector{Matrix{Float64}}
+    PhaseMats::P
     tMat::Vector{Matrix{Float64}}
     dict_ch2ich::Vector{Int64}
     keys6j::Vector{Vector{Int64}}
@@ -126,7 +194,9 @@ struct PandyaObject
     Mats_ph::Vector{Matrix{Float64}}
     vec_flat::Vector{Float64}
     idxdict_nth::Dict{UInt64,Int64}
-    Pandya3Channels::Vector{NTuple{3,Int64}}
+    Pandya3Channels::T
+    inverse_plan::Vector{InversePandyaPlan}
+    forward_plans::Vector{ForwardPandyaPlan}
 end
 
 mutable struct valDictMonopole

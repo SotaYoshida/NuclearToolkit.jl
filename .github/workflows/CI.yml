@@ -79,6 +79,7 @@ jobs:
           julia --project="@." -t 4 ./example/sample_script.jl > ./example/log_sample_script.txt
           rm vsimsrg*.snt
       - name: commit changed logfile
+        if: ${{ startsWith(github.ref, 'refs/heads/') }}
         uses: stefanzweifel/git-auto-commit-action@v4.2.0
         with:
           commit_message: Update log_sample_script.txt  

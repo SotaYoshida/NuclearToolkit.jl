@@ -709,12 +709,12 @@ function call_d6j_defbyrun(j1::Int64,j2::Int64,j3::Int64,j4::Int64,j5::Int64,j6:
     if j6 == 0; return delta(j1,j5) * delta(j2,j4) * get_phase_j3(j1,j2,j3) / sqrt(1.0*(j2+1)*(j5+1)); end 
     if def_mode
         nkey = get_nkey6(j1,j2,j3,j4,j5,j6)
+        # Definition mode returns zero for an already registered entry. Check
+        # first: the same angular momenta recur for many radial orbit pairs.
+        haskey(d6j,nkey) && return 0.0
         t6j = wigner6j(Float64,j1//2,j2//2,j3//2,j4//2,j5//2,j6//2)
-        if !haskey(d6j,nkey) #&& t6j != 0.0
-            d6j[nkey] = t6j
-            return t6j 
-        end
-        return 0.0
+        d6j[nkey] = t6j
+        return t6j
     else
         nkey = get_nkey6(j1,j2,j3,j4,j5,j6)
         return d6j[nkey]

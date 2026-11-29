@@ -373,7 +373,10 @@ returns ``[X_2,Y_2]_1 - [Y_2,X_2]_1``, whose elements are given as
 ``[X_2,Y_2]_{ij} = 1/(2[j_i]) \\sum_{abc}\\sum_{J}[J](n'_an'_bn_c-n_an_bn'_c)(X_{2,ciab}Y_{2,abcj}-Y_{2,ciab}X_{2,abcj})``
 """
 function comm221ss!(X::Op,Y::Op,ret::Op,HFobj::HamiltonianNormalOrdered,Chan1b::chan1b,Chan2bD::chan2bD,PandyaObj::PandyaObject,to) where Op<:Operator
-    Chan2b = Chan2bD.Chan2b    
+    # Only the elements XY[(c,i),(c,j)] of the channel products enter, so each orbit c
+    # needs the rows and columns of the kets that contain it. The weight n_a n_b is
+    # needed when c is not full and (1-n_a)(1-n_b) only when c is occupied.
+    Chan2b = Chan2bD.Chan2b
     vecs_nab = PandyaObj.vecs_nab
     vecs_nab_bar = PandyaObj.vecs_nab_bar
     tMats = PandyaObj.tMat
@@ -381,95 +384,127 @@ function comm221ss!(X::Op,Y::Op,ret::Op,HFobj::HamiltonianNormalOrdered,Chan1b::
     x2bs = X.twobody; y2bs = Y.twobody; m1bs = ret.onebody
     sps = HFobj.modelspace.sps
     dim1b = size(m1bs[1])[1]
-    ch_dict = Chan2bD.dict_ch_idx_from_ket
-    nthre = Threads.maxthreadid()
-    for i=1:2*nthre; PandyaObj.copy_1bmat[i] .= 0.0;end
-    @inbounds @threads :dynamic for ch in eachindex(x2bs)
-        tbc = Chan2b[ch]; nket = tbc.nkets
-        if nket == 0; continue;end
-        J = tbc.J; Tz = tbc.Tz
-        x2 = x2bs[ch]; y2 = y2bs[ch]
-        tdict = ch_dict[div(Tz+2,2)+1]
-        NJ = 2.0*J+1.0
-        vec_nab = vecs_nab[ch]
-        vec_nab_bar = vecs_nab_bar[ch]
-        tid = threadid()
-        tMat = tMats[tid]
-        XY  = @view tMat[1:nket,1:nket]
-        XYbar = @view tMat[nket+1:2*nket,nket+1:2*nket]
-        XnY = @view tMat[1:nket,nket+1:2*nket]
-        YnX = @view tMat[nket+1:2*nket,1:nket]
-
-        mul_dvec_mat!(nket,vec_nab,y2,XnY)
-        BLAS.gemm!('N','N',1.0,x2,XnY,0.0,XY)
-        mul_dvec_mat!(nket,vec_nab,x2,YnX)
-        BLAS.gemm!('N','N',-1.0,y2,YnX,1.0,XY)
-        mul_dvec_mat!(nket,vec_nab_bar,y2,XnY)
-        BLAS.gemm!('N','N',1.0,x2,XnY,0.0,XYbar)
-        mul_dvec_mat!(nket,vec_nab_bar,x2,YnX)
-        BLAS.gemm!('N','N',-1.0,y2,YnX,1.0,XYbar)
-
-        for c = 1:2*dim1b
-            oc = sps[c]; jc = oc.j; nc = oc.occ[1]; nbar_c = 1-nc
-            pn_ij = 0
-            if Tz==0
-                pn_ij = ifelse(oc.tz==-1,2,1)
-            else
-                pn_ij = ifelse(oc.tz==-1,1,2)
+    norb = length(sps)
+    nch = length(Chan2b)
+    if length(PandyaObj.copy_1bmat) != 2nch
+        resize!(PandyaObj.copy_1bmat,2nch)
+        for i in 1:2nch;PandyaObj.copy_1bmat[i]=zeros(dim1b,dim1b);end
+    end
+    for M in PandyaObj.copy_1bmat;fill!(M,0.);end
+    _foreach_imsrg_channel(Chan2b) do ch, slot
+        @inbounds begin
+            tbc = Chan2b[ch]; nket = tbc.nkets
+            if nket == 0; return;end
+            J = tbc.J; tkets = tbc.kets
+            x2 = x2bs[ch]; y2 = y2bs[ch]
+            NJ = 2.0*J+1.0
+            # kets containing each orbit: positions start[c]:start[c+1]-1 of members
+            start = zeros(Int,norb+1)
+            for (a,b) in tkets; start[a+1]+=1; a!=b && (start[b+1]+=1); end
+            start[1]=1; for c in 1:norb; start[c+1]+=start[c]; end
+            members = Vector{Int}(undef,start[end]-1); fillpos = copy(start)
+            for (k,(a,b)) in enumerate(tkets)
+                members[fillpos[a]]=k; fillpos[a]+=1
+                a!=b && (members[fillpos[b]]=k; fillpos[b]+=1)
             end
-            tmat = PandyaObj.copy_1bmat[(pn_ij-1)*nthre+tid]
-            chan1b = Chan1b.chs1b[pn_ij]
-            for idx_i = 1:dim1b
-                i = 2*(idx_i-1) + pn_ij
-                oi = sps[i]; ji = oi.j
-                if Tz != sps[i].tz + sps[c].tz; continue;end
-                if !tri_check(jc,ji,2*J);continue;end
-                if abs(Tz) == 2 && J%2 == 1 && c==i;continue;end
-                jdeno = 1.0/(ji+1)
-                sqfac_ci = ifelse(c==i,sqrt(2.0),1.0)
-                tf_ci = ((div(ji+jc,2)+J+1) % 2 == 1)
-                fflip_ci = ifelse(tf_ci,-1.0,1.0)
-                phase_ci = ifelse(c>i,fflip_ci,1)
-                i_ci = 0
-                nkey = get_nkey3_ketJ(c,i,J)
-                if c>i; nkey=get_nkey3_ketJ(i,c,J);end
-                
-                tmp = tdict[nkey]
-                if tmp[1] == ch; i_ci = tmp[2];end
-                if i_ci == 0; continue; end
-
-                for j in chan1b[i]
-                    idx_j = div(j,2) + j%2
-                    jj = sps[j].j
-                    if Tz != sps[j].tz + sps[c].tz; continue;end
-                    if !tri_check(jc,jj,2*J);continue;end
-                    if abs(Tz) ==2 && J%2 == 1 && c==j;continue;end
-                    sqfac_cj = ifelse(c==j,sqrt(2.0),1.0)
-                    tf_cj = ((div(jj+jc,2)+J+1) % 2 == 1)
-                    fflip_cj = ifelse(tf_cj, -1.0, 1.0)
-                    phase_cj = ifelse(c>j,fflip_cj,1.0)
-                    i_cj = 0                    
-                    nkey = get_nkey3_ketJ(c,j,J)
-                    if c > j; nkey = get_nkey3_ketJ(j,c,J);end
-
-                    tmp = tdict[nkey]
-                    if tmp[1] == ch; i_cj = tmp[2];end
-                    if i_cj == 0; continue; end                   
-                    
-                    sqfac = sqfac_ci*sqfac_cj
-                    v_1 = nbar_c * XY[i_ci,i_cj]
-                    v_2 = nc * XYbar[i_ci,i_cj]
-                    tmat[idx_i,idx_j] += phase_ci * phase_cj * NJ *sqfac* jdeno  * (v_1 + v_2)
-                    if idx_i != idx_j; tmat[idx_j,idx_i] = hZ * tmat[idx_i,idx_j];end
+            hole = [k for k in 1:nket if !iszero(vecs_nab[ch][k])]
+            part = [k for k in 1:nket if !iszero(vecs_nab_bar[ch][k])]
+            buf = vec(tMats[slot])
+            for c = 1:norb
+                S = view(members,start[c]:start[c+1]-1); m = length(S)
+                m == 0 && continue
+                oc = sps[c]; jc = oc.j; nc = oc.occ[1]; nbar_c = 1-nc
+                # B = nbar_c*X[S,:]*diag(nab)*Y[:,S] + nc*X[S,:]*diag(nab_bar)*Y[:,S]
+                B = reshape(view(buf,1:m*m),m,m); fill!(B,0.0)
+                off = m*m
+                for (w,act,f) in ((vecs_nab[ch],hole,nbar_c),(vecs_nab_bar[ch],part,nc))
+                    (iszero(f) || isempty(act)) && continue
+                    na = length(act)
+                    L = reshape(view(buf,off+1:off+m*na),m,na)
+                    R = reshape(view(buf,off+m*na+1:off+2*m*na),na,m)
+                    for (t,a) in enumerate(act), (p,k) in enumerate(S)
+                        L[p,t] = x2[k,a]
+                    end
+                    for (p,k) in enumerate(S), (t,a) in enumerate(act)
+                        R[t,p] = f*w[a]*y2[a,k]
+                    end
+                    BLAS.gemm!('N','N',1.0,L,R,1.0,B)
+                end
+                for p in 1:m
+                    kp = S[p]; a,b = tkets[kp]; i = ifelse(a==c,b,a)
+                    oi = sps[i]; ji = oi.j
+                    pn_ij = 2 - i%2; idx_i = div(i,2)+i%2
+                    tmat = PandyaObj.copy_1bmat[(pn_ij-1)*nch+ch]
+                    jdeno = 1.0/(ji+1)
+                    sqfac_ci = ifelse(c==i,sqrt(2.0),1.0)
+                    phase_ci = ifelse(c>i,ifelse((div(ji+jc,2)+J+1)%2==1,-1.0,1.0),1.0)
+                    for q in 1:m
+                        kq = S[q]; a2,b2 = tkets[kq]; j = ifelse(a2==c,b2,a2)
+                        oj = sps[j]
+                        (j>=i && oj.l==oi.l && oj.j==ji && oj.tz==oi.tz) || continue
+                        idx_j = div(j,2)+j%2
+                        sqfac_cj = ifelse(c==j,sqrt(2.0),1.0)
+                        phase_cj = ifelse(c>j,ifelse((div(oj.j+jc,2)+J+1)%2==1,-1.0,1.0),1.0)
+                        v = B[p,q] + hZ*B[q,p]
+                        tmat[idx_i,idx_j] += phase_ci * phase_cj * NJ * sqfac_ci*sqfac_cj * jdeno * v
+                        if idx_i != idx_j; tmat[idx_j,idx_i] = hZ * tmat[idx_i,idx_j];end
+                    end
                 end
             end
         end
     end
-    for i = 1:2*nthre
-        pn_ij = ifelse(i<=nthre,1,2)
+    for i = 1:2*nch
+        pn_ij = ifelse(i<=nch,1,2)
         t1b = m1bs[pn_ij]
         axpy!(1.0,PandyaObj.copy_1bmat[i],t1b)
-    end   
+    end
+    return nothing
+end
+
+# Each worker owns its scratch slot even if its task migrates to another
+# thread. Dispatch large channels first, then take the next available one;
+# contiguous channel ranges can differ greatly in dense-matrix work.
+function _foreach_imsrg_channel(f::F, channels) where F
+    order = sortperm(channels; by=ch -> ch.nkets, rev=true)
+    nworkers = min(Threads.nthreads(:default), length(order))
+    if nworkers <= 1
+        for ch in order
+            f(ch, 1)
+        end
+        return nothing
+    end
+    next = Threads.Atomic{Int}(1)
+    @sync for slot in 1:nworkers
+        Threads.@spawn begin
+            while true
+                i = Threads.atomic_add!(next, 1)
+                i > length(order) && break
+                f(order[i], slot)
+            end
+        end
+    end
+    return nothing
+end
+
+# f(task, slot) over 1:ntasks with dynamic assignment; slot indexes per-worker scratch.
+function _foreach_imsrg_task(f::F, ntasks) where F
+    nworkers = min(Threads.nthreads(:default), ntasks)
+    if nworkers <= 1
+        for t in 1:ntasks
+            f(t, 1)
+        end
+        return nothing
+    end
+    next = Threads.Atomic{Int}(1)
+    @sync for slot in 1:nworkers
+        Threads.@spawn begin
+            while true
+                t = Threads.atomic_add!(next, 1)
+                t > ntasks && break
+                f(t, slot)
+            end
+        end
+    end
     return nothing
 end
 
@@ -482,36 +517,42 @@ function comm222ph_ss!(X::Op,Y::Op,ret::Op,HFobj::HamiltonianNormalOrdered,Chan2
     phkets = PandyaObj.phkets
     PhaseMats = PandyaObj.PhaseMats
     Zbars = PandyaObj.Zbars; XYbars = PandyaObj.XYbars
-    @timeit to "Pandya loop" @inbounds @threads :dynamic for ich in eachindex(Chan2b_Pandya)
-        ch_cc,nKets_cc,nhh,nph = numbers[ich]
-        nph_kets = nhh + nph
-        if nKets_cc * nph_kets == 0; continue; end
-        tbc_cc = Chan2b_Pandya[ich]
-        Zbar = Zbars[ich] #; Zbar .= 0.0
+    @timeit to "Pandya loop" _foreach_imsrg_channel(Chan2b_Pandya) do ich, slot
+        @inbounds begin
+            ch_cc,nKets_cc,nhh,nph = numbers[ich]
+            nph_kets = nhh + nph
+            if nKets_cc * nph_kets == 0; return; end
+            tbc_cc = Chan2b_Pandya[ich]
+            Zbar = Zbars[ich] #; Zbar .= 0.0
         
-        tid = threadid()
-        Xbar_ph = @view XYbars[tid][1][1:nKets_cc,1:2*nph_kets]
-        Ybar_ph = @view XYbars[tid][2][1:2*nph_kets,1:nKets_cc]
-        Xbar_ph .= 0.0; Ybar_ph .= 0.0
+            Xbar_ph = @view XYbars[slot][1][1:nKets_cc,1:2*nph_kets]
+            Ybar_ph = @view XYbars[slot][2][1:2*nph_kets,1:nKets_cc]
+            Xbar_ph .= 0.0; Ybar_ph .= 0.0
         
-        DoPandyaTransformation(X, Xbar_ph, tbc_cc, Chan2bD, HFobj, nph_kets, d6j_lj, to, "T")
-        DoPandyaTransformation(Y, Ybar_ph, tbc_cc, Chan2bD, HFobj, nph_kets, d6j_lj, to, "N")
+            if isempty(PandyaObj.forward_plans)
+                DoPandyaTransformation(X, Xbar_ph, tbc_cc, Chan2bD, HFobj, nph_kets, d6j_lj, to, "T")
+                DoPandyaTransformation(Y, Ybar_ph, tbc_cc, Chan2bD, HFobj, nph_kets, d6j_lj, to, "N")
+            else
+                apply_forward_pandya!(X,Y,Xbar_ph,Ybar_ph,PandyaObj.forward_plans[ich])
+            end
 
-        PhaseMat = PhaseMats[ich]; PhaseMat .= 1.0
-        tkets = tbc_cc.kets
-        for iket in eachindex(tkets)
-            p,q = tkets[iket]
-            jp = sps[p].j; jq = sps[q].j
-            if div(jp+jq,2) % 2 != 0;continue;end
-            tv = @view PhaseMat[iket,:]; tv .*= -1.0
-            tv = @view PhaseMat[:,iket]; tv .*= -1.0
+            phase = PhaseMats[ich]
+            Zleft  = @view Zbar[:,1:nKets_cc]
+            Zright = @view Zbar[:,nKets_cc+1:2*nKets_cc]
+            tmpMat = PandyaObj.tMat[slot]
+            if phase isa AbstractVector
+                calcZbar!(Xbar_ph,Ybar_ph,phase,phkets[ich],tmpMat,hy,nph_kets,nKets_cc,Zleft,Zright,hz)
+            else
+                # Compatibility with utilities constructed with dense phases.
+                fill!(phase,1.0)
+                for (i,(a,b)) in enumerate(tbc_cc.kets)
+                    iseven(div(sps[a].j+sps[b].j,2)) || continue
+                    view(phase,i,:) .*= -1.0
+                    view(phase,:,i) .*= -1.0
+                end
+                calcZbar!(Xbar_ph,Ybar_ph,phase,view(phase,phkets[ich],:),tmpMat,hy,nph_kets,nKets_cc,Zleft,Zright,hz)
+            end
         end
-        PhaseMatY = @view PhaseMat[phkets[ich],:]
-        
-        Zleft  = @view Zbar[:,1:nKets_cc]
-        Zright = @view Zbar[:,nKets_cc+1:2*nKets_cc]
-        tmpMat = PandyaObj.tMat[tid]             
-        calcZbar!(Xbar_ph,Ybar_ph,PhaseMat,PhaseMatY,tmpMat,hy,nph_kets,nKets_cc,Zleft,Zright,hz)
     end
     @timeit to "AddInv" AddInvPandya!(Zbars,ret,Chan2bD,d6j_lj,PandyaObj,sps,to)
     return nothing
@@ -562,6 +603,16 @@ function def_d6j_lj_by_run!(X::Op,Y::Op,HFobj::HamiltonianNormalOrdered,Chan2bD:
             end
         end
     end
+    if isempty(PandyaObj.inverse_plan)
+        @timeit to "inverse Pandya plan" push!(PandyaObj.inverse_plan,
+            prep_inverse_pandya(Chan2bD,d6j_lj,PandyaObj,sps))
+    end
+    if isempty(PandyaObj.forward_plans)
+        @timeit to "forward Pandya plans" for ich in eachindex(Chan2b_Pandya)
+            _,_,nhh,nph = numbers[ich]
+            push!(PandyaObj.forward_plans,prep_forward_pandya(Chan2b_Pandya[ich],Chan2bD,HFobj,nhh+nph,d6j_lj))
+        end
+    end
     return nothing
 end
 
@@ -588,7 +639,33 @@ function calcZbar!(Xbar,Ybar,PhaseMat,PhaseMatY,tmpMat,hy,nph_kets,nKets_cc,Zlef
     return nothing
 end
 
+# Factorized phases and an in-place symmetric/antisymmetric combination avoid
+# a dense phase table and the full temporary copies of both Zbar halves.
+function calcZbar!(Xbar,Ybar,phase::AbstractVector,phidx::AbstractVector,tmpMat,hy,nph,n,Zleft,Zright,hz)
+    BLAS.gemm!('N','N',1.0,Xbar,Ybar,0.0,Zleft)
+    transformed = @view tmpMat[1:2*nph,1:n]
+    @inbounds for j in 1:n, i in 1:nph
+        sign = phase[phidx[i]]*phase[j]
+        transformed[i,j] = Ybar[nph+i,j]*sign
+        transformed[nph+i,j] = Ybar[i,j]*sign
+    end
+    BLAS.gemm!('N','N',hy,Xbar,transformed,0.0,Zright)
+    @inbounds for j in 1:n, i in 1:j
+        a,b = Zright[i,j],Zright[j,i]
+        sign = phase[i]*phase[j]
+        Zright[i,j] = a + sign*b
+        Zright[j,i] = b + sign*a
+        a,b = Zleft[i,j],Zleft[j,i]
+        Zleft[i,j] = a + hz*b
+        Zleft[j,i] = b + hz*a
+    end
+    return nothing
+end
+
 function AddInvPandya!(Zbars::Vector{Matrix{Float64}},ret::Operator,Chan2bD::chan2bD,d6j_lj,PandyaObj::PandyaObject,sps,to)
+    if !isempty(PandyaObj.inverse_plan)
+        return apply_inverse_pandya!(Zbars,ret,PandyaObj.inverse_plan[1],PandyaObj.Pandya3Channels)
+    end
     Chan2b =Chan2bD.Chan2b
     Chan2b_Pandya = PandyaObj.Chan2b
     dict_2b_ch = Chan2bD.dict_ch_JPT
@@ -599,8 +676,14 @@ function AddInvPandya!(Zbars::Vector{Matrix{Float64}},ret::Operator,Chan2bD::cha
 
     PandyaChannels = PandyaObj.Pandya3Channels
     vec = PandyaObj.vec_flat
-    vec .*= 0.0
     idxdict_nth = PandyaObj.idxdict_nth
+    if isempty(idxdict_nth) && !isempty(PandyaChannels)
+        resize!(vec,length(PandyaChannels))
+        for (nth,(ch,ibra,iket)) in enumerate(PandyaChannels)
+            idxdict_nth[get_nkey3_u(ch,ibra,iket)] = nth
+        end
+    end
+    fill!(vec,0.0)
 
     @inbounds @threads for nth in eachindex(PandyaChannels)
         tmp = PandyaChannels[nth]
@@ -659,6 +742,163 @@ function AddInvPandya!(Zbars::Vector{Matrix{Float64}},ret::Operator,Chan2bD::cha
             end
         end
     end    
+    return nothing
+end
+
+function append_inverse_pandya_row!(channels,indices,weights,a,b,c,d,J,sps,Chan2bD,d6j_lj,PandyaObj)
+    ja,jb,jc,jd = sps[a].j,sps[b].j,sps[c].j,sps[d].j
+    aTz = abs(sps[a].tz+sps[d].tz)
+    parity = iseven(sps[a].l+sps[d].l) ? 1 : -1
+    flipad,flipcb = a>d,c>b
+    keyad = get_nkey2_u(min(a,d),max(a,d))
+    keycb = get_nkey2_u(min(c,b),max(c,b))
+    divval = div(ja+jd,2)
+    for Jp in max(abs(div(ja-jd,2)),abs(div(jb-jc,2))):min(divval,div(jc+jb,2))
+        sixj = call_d6j_defined(ja,jb,2*J,jc,jd,2*Jp,d6j_lj)
+        abs(sixj)<1.e-8 && continue
+        ich = PandyaObj.dict_ch2ich[Chan2bD.dict_ch_JPT[get_nkey3_JPT(aTz,parity,Jp)].Vch]
+        n = PandyaObj.Chan2b[ich].nkets
+        lookup = PandyaObj.dict_ich_idx_from_ketcc[ich]
+        row = lookup[keyad]
+        col = lookup[keycb] + (flipcb ? n : 0)
+        phase = flipad && isodd(divval+Jp+1) ? -1.0 : 1.0
+        # Preserve the multiplication order used by z_from_zbar.
+        _push_pandya_term!(channels,indices,weights,ich,row+(col-1)*n,hahat(Jp)*phase*sixj)
+    end
+    return nothing
+end
+
+function prep_inverse_pandya(Chan2bD,d6j_lj,PandyaObj,sps;compact=true)
+    maxindex = maximum(length, PandyaObj.Zbars;init=0)
+    C,I = _pandya_index_types(length(PandyaObj.Zbars),maxindex)
+    return prep_inverse_pandya(Chan2bD,d6j_lj,PandyaObj,sps,C,I;compact=compact)
+end
+
+# Count candidate J terms without evaluating 6j symbols. Some vanish and are
+# skipped, so this is an upper bound that avoids growing multi-GB vectors.
+function inverse_pandya_term_bound(Chan2bD,targets,sps)
+    count = 0
+    for (ch,ibra,iket) in targets
+        kets = Chan2bD.Chan2b[ch].kets
+        i,j = kets[ibra]; k,l = kets[iket]
+        ji,jj,jk,jl = sps[i].j,sps[j].j,sps[k].j,sps[l].j
+        count += max(0,min(div(ji+jl,2),div(jj+jk,2))-max(div(abs(ji-jl),2),div(abs(jj-jk),2))+1)
+        if i!=j && k!=l
+            count += max(0,min(div(ji+jk,2),div(jj+jl,2))-max(div(abs(ji-jk),2),div(abs(jj-jl),2))+1)
+        end
+    end
+    return count
+end
+
+function prep_inverse_pandya(Chan2bD,d6j_lj,PandyaObj,sps,::Type{C},::Type{I};compact=true) where {C<:Integer,I<:Integer}
+    weights = _pandya_term_builder(length(PandyaObj.Zbars),maximum(length,PandyaObj.Zbars;init=0),compact)
+    return _prep_inverse_pandya(Chan2bD,d6j_lj,PandyaObj,sps,C,I,weights)
+end
+
+function _prep_inverse_pandya(Chan2bD,d6j_lj,PandyaObj,sps,::Type{C},::Type{I},weights::W) where {C<:Integer,I<:Integer,W}
+    ntargets = length(PandyaObj.Pandya3Channels)
+    nterms = inverse_pandya_term_bound(Chan2bD,PandyaObj.Pandya3Channels,sps)
+    offsets = Int[1]
+    channels,indices = C[],I[]
+    exchange = Int8[]
+    phases,norms = Float64[],Float64[]
+    sizehint!(offsets,2*ntargets+1)
+    if weights isa Vector
+        sizehint!(channels,nterms);sizehint!(indices,nterms)
+    end
+    sizehint!(weights,nterms)
+    sizehint!(exchange,ntargets);sizehint!(phases,ntargets);sizehint!(norms,ntargets)
+    for (ch,ibra,iket) in PandyaObj.Pandya3Channels
+        tbc = Chan2bD.Chan2b[ch]
+        i,j = tbc.kets[ibra]
+        k,l = tbc.kets[iket]
+        append_inverse_pandya_row!(channels,indices,weights,i,j,k,l,tbc.J,sps,Chan2bD,d6j_lj,PandyaObj)
+        push!(offsets,length(weights)+1)
+        mode = if k==l
+            Int8(1)
+        elseif i==j
+            Int8(iseven(div(sps[i].j+sps[j].j,2)+div(sps[k].j+sps[l].j,2)) ? 1 : -1)
+        else
+            append_inverse_pandya_row!(channels,indices,weights,i,j,l,k,tbc.J,sps,Chan2bD,d6j_lj,PandyaObj)
+            Int8(0)
+        end
+        push!(offsets,length(weights)+1)
+        push!(exchange,mode)
+        push!(phases,iseven(div(sps[k].j+sps[l].j,2)-tbc.J) ? 1.0 : -1.0)
+        push!(norms,(i==j)==(k==l) ? 1.0+delta(i,j) : sqrt(2.0))
+    end
+    terms = _finish_pandya_terms(channels,indices,weights)
+    order = _inverse_pandya_order(offsets,terms[1],terms[2],PandyaObj.Zbars)
+    storage = terms[3] isa PackedWeights ? (terms[3].terms,) : terms
+    _permute_pandya_rows!(offsets,order,storage...)
+    return InversePandyaPlan(offsets,terms...,exchange,phases,norms,order,zeros(length(offsets)-1))
+end
+
+# Store the rows in evaluation order; offsets then refer to positions in `order`.
+function _permute_pandya_rows!(offsets,order,storage...)
+    moved = Vector{Int}(undef,length(offsets)); moved[1] = 1
+    for (t,r) in enumerate(order); moved[t+1] = moved[t]+offsets[r+1]-offsets[r]; end
+    for v in storage
+        w = similar(v)
+        for (t,r) in enumerate(order)
+            n = offsets[r+1]-offsets[r]
+            n > 0 && copyto!(w,moved[t],v,offsets[r],n)
+        end
+        copyto!(v,w)
+    end
+    copyto!(offsets,moved)
+    return nothing
+end
+
+# Rows by the Zbar column, then row, of their first term; empty rows last.
+# Offsets here are still by row.
+function _inverse_pandya_order(offsets,channels,indices,Zbars)
+    nrow = length(offsets)-1
+    base = zeros(Int,length(Zbars)+1)
+    for (c,Z) in enumerate(Zbars); base[c+1] = base[c]+size(Z,2); end
+    keys = Vector{UInt64}(undef,nrow)
+    @inbounds for r in 1:nrow
+        o = offsets[r]
+        keys[r] = if o==offsets[r+1]
+            typemax(UInt64)
+        else
+            ch = Int(channels[o]); n = size(Zbars[ch],1); i = Int(indices[o])-1
+            UInt64(base[ch]+div(i,n))<<32 | UInt64(rem(i,n))
+        end
+    end
+    return Vector{Int32}(sortperm(keys))
+end
+
+@inline function inverse_pandya_sum(plan::InversePandyaPlan,row,Zbars)
+    z = 0.0
+    @inbounds for n in plan.offsets[row]:plan.offsets[row+1]-1
+        ch,idx,w = _pandya_term(plan,n)
+        z -= w*Zbars[ch][idx]
+    end
+    return z
+end
+
+function apply_inverse_pandya!(Zbars,ret,plan::InversePandyaPlan,targets)
+    hermite = ret.hermite[1]
+    values = plan.values; order = plan.order
+    # Row sums in plan order: each thread takes a contiguous run of rows that
+    # read neighbouring Zbar columns.
+    @inbounds @threads for t in eachindex(order)
+        values[order[t]] = inverse_pandya_sum(plan,t,Zbars)
+    end
+    # Each task owns both matrix elements of one distinct bra/ket pair.
+    # No shared reduction or thread-indexed scratch buffer is needed.
+    @inbounds @threads for nth in eachindex(targets)
+        ch,ibra,iket = targets[nth]
+        !hermite && ibra==iket && continue
+        commij = values[2*nth-1]
+        mode = plan.exchange[nth]
+        commji = mode==0 ? values[2*nth] : mode*commij
+        v = -(commij-plan.phases[nth]*commji)/plan.norms[nth]
+        mat = ret.twobody[ch]
+        mat[ibra,iket] += v
+        mat[iket,ibra] = hermite ? mat[ibra,iket] : -mat[ibra,iket]
+    end
     return nothing
 end
 
@@ -753,114 +993,155 @@ function prep122(HFobj::HamiltonianNormalOrdered,Chan1b::chan1b,Chan2bD::chan2bD
     end
     return util122
 end
+# W[:,ij] = sum_t cy_t Y2[:,ab_t] + cx_t X2[:,ab_t] over the kets ab_t that differ from
+# ij by one orbit (util122); Z2 -= W + hZ*W^T. A task fills a block of rows of W
+# for every column, so the row blocks of X2 and Y2 stay in cache, and large
+# channels spread over workers. W and the coefficients live in one buffer per
+# model space; the coefficients are formed once per column.
+const _COMM122_W = Ref{Any}(nothing)
+const _COMM122_ROWS = Ref(64)
+function _comm122_buffers(Chan2b,util122)
+    c = _COMM122_W[]
+    if c === nothing || c[1] !== Chan2b
+        offsets = [cumsum([0;[length(u.ind2s) for u in util122[ch]]]) for ch in eachindex(Chan2b)]
+        c = (Chan2b,[zeros(ch.nkets,ch.nkets) for ch in Chan2b],offsets,
+            [zeros(o[end]) for o in offsets],[zeros(o[end]) for o in offsets])
+        _COMM122_W[] = c
+    end
+    return c[2],c[3],c[4],c[5]
+end
 function comm122ss!(X::Op,Y::Op,ret::Op,Chan2b::Vector{chan2b},PandyaObj::PandyaObject,to) where Op<:Operator
     hZ = ifelse(ret.hermite[1],1.0,-1.0)
     x1 = X.onebody; x2bs = X.twobody
     y1 = Y.onebody; y2bs = Y.twobody; m2bs = ret.twobody
     util122 = PandyaObj.util122
-    tMats = PandyaObj.tMat
-    XYbars = PandyaObj.XYbars
-    @inbounds @threads :dynamic for ch in eachindex(x2bs)
-        tid = threadid()
-        x2 = x2bs[ch]; y2 = y2bs[ch]; z2 = m2bs[ch]
-        tkets = Chan2b[ch].kets
-        dim = Chan2b[ch].nkets
-        tmp_util = util122[ch]
-        tM = tMats[tid]
-        w2  = @view tM[1:dim,1:dim]
-        M_L = XYbars[tid][1]
-        M_R = XYbars[tid][2]
-        tx1_i = @view tM[1:dim,dim+1]
-        tx1_j = @view tM[1:dim,dim+2]
-        ty1_i = @view tM[1:dim,dim+3]
-        ty1_j = @view tM[1:dim,dim+4]
-        for idx_ij in eachindex(tkets) 
-            i,j = tkets[idx_ij]
-            idx_i = div(i,2)+i%2; pn_i = 2-i%2
-            idx_j = div(j,2)+j%2; pn_j = 2-j%2
-
-            util = tmp_util[idx_ij]
-            ind1_ia = util.ind1_ia; ln_ia = length(ind1_ia)
-            ind1_ja = util.ind1_ja; ln_ja = length(ind1_ja)
-            idxs = util.ind2s
-            factor_ia = util.factor_ia
-            factor_ja = util.factor_ja
-
-            lidxs = length(idxs)
-            y2col = @view y2[:,idxs]
-            x2col = @view x2[:,idxs]
-            w2col = @view w2[:,idx_ij]
-
-            x1_i = @view tx1_i[1:ln_ia]; x1_i .= @view x1[pn_i][ind1_ia,idx_i]
-            x1_j = @view tx1_j[1:ln_ja]; x1_j .= @view x1[pn_j][ind1_ja,idx_j]
-            y1_i = @view ty1_i[1:ln_ia]; y1_i .= @view y1[pn_i][ind1_ia,idx_i]
-            y1_j = @view ty1_j[1:ln_ja]; y1_j .= @view y1[pn_j][ind1_ja,idx_j]
-            left = @view M_L[1:dim,1:2*lidxs]
-            lL = @view left[:,1:lidxs]
-            lL .= y2col            
-            lR = @view left[:,lidxs+1:2*lidxs]
-            lR .= x2col
-            lxi = lyi = ln_ia
-            lxj = lyj = ln_ja
-
-            right = @view M_R[1:2*lidxs,1]
-            rtmp = @view right[1:lxi]
-            BLAS.gemv!('N',1.0,factor_ia,x1_i,0.0,rtmp)
-            rtmp = @view right[lxi+1:lxi+lxj]
-            BLAS.gemv!('N',1.0,factor_ja,x1_j,0.0,rtmp)
-            rtmp = @view right[lxi+lxj+1:lxi+lxj+lyi]
-            BLAS.gemv!('N',-1.0,factor_ia,y1_i,0.0,rtmp)
-            rtmp = @view right[lxi+lxj+lyi+1:lxi+lxj+lyi+lyj]
-            BLAS.gemv!('N',-1.0,factor_ja,y1_j,0.0,rtmp)
-            BLAS.gemv!('N',1.0,left,right,0.0,w2col)
-
-            if i==j; w2col .*= 2.0;end
+    W,offsets,CY,CX = _comm122_buffers(Chan2b,util122)
+    rows = _COMM122_ROWS[]
+    tasks = NTuple{2,Int}[]
+    for ch in sortperm(Chan2b;by=c->c.nkets,rev=true), r0 in 1:rows:Chan2b[ch].nkets
+        push!(tasks,(ch,r0))
+    end
+    # cy = s*[F_ia x1_i; F_ja x1_j], cx = -s*[F_ia y1_i; F_ja y1_j], s = 2 for i==j
+    _foreach_imsrg_task(length(tasks)) do t, slot
+        @inbounds begin
+            ch,c0 = tasks[t]
+            tkets = Chan2b[ch].kets; dim = Chan2b[ch].nkets
+            off = offsets[ch]; cy = CY[ch]; cx = CX[ch]
+            for idx_ij in c0:min(c0+rows-1,dim)
+                i,j = tkets[idx_ij]
+                idx_i = div(i,2)+i%2; pn_i = 2-i%2
+                idx_j = div(j,2)+j%2; pn_j = 2-j%2
+                util = util122[ch][idx_ij]
+                s = ifelse(i==j,2.0,1.0); o = off[idx_ij]
+                for (F,ind,pn,idx,o2) in ((util.factor_ia,util.ind1_ia,pn_i,idx_i,o),
+                                         (util.factor_ja,util.ind1_ja,pn_j,idx_j,o+length(util.ind1_ia)))
+                    for n in axes(F,1)
+                        vx = 0.0; vy = 0.0
+                        for (m,a) in enumerate(ind)
+                            vx += F[n,m]*x1[pn][a,idx]; vy += F[n,m]*y1[pn][a,idx]
+                        end
+                        cy[o2+n] = s*vx; cx[o2+n] = -s*vy
+                    end
+                end
+            end
         end
-        z2 .-= w2
-        axpy!(-hZ,w2',z2)
+    end
+    _foreach_imsrg_task(length(tasks)) do t, slot
+        @inbounds begin
+            ch,r0 = tasks[t]
+            x2 = x2bs[ch]; y2 = y2bs[ch]; w = W[ch]
+            dim = Chan2b[ch].nkets; r1 = min(r0+rows-1,dim)
+            off = offsets[ch]; cy = CY[ch]; cx = CX[ch]; utils = util122[ch]
+            for idx_ij in 1:dim
+                idxs = utils[idx_ij].ind2s; o = off[idx_ij]
+                @simd for r in r0:r1; w[r,idx_ij] = 0.0; end
+                for n in eachindex(idxs)
+                    a = idxs[n]; c1 = cy[o+n]; c2 = cx[o+n]
+                    @simd for r in r0:r1
+                        w[r,idx_ij] += c1*y2[r,a] + c2*x2[r,a]
+                    end
+                end
+            end
+        end
+    end
+# Z2 -= W + hZ*W^T by column blocks; a task owns its columns of Z2.
+    _foreach_imsrg_task(length(tasks)) do t, slot
+        @inbounds begin
+            ch,c0 = tasks[t]
+            w = W[ch]; z2 = m2bs[ch]; dim = Chan2b[ch].nkets
+            c1 = min(c0+rows-1,dim)
+            for r0 in 1:rows:dim
+                r1 = min(r0+rows-1,dim)
+                for c in c0:c1
+                    @simd for r in r0:r1
+                        z2[r,c] -= w[r,c] + hZ*w[c,r]
+                    end
+                end
+            end
+        end
     end
     return nothing
 end
 
 function comm222_pphh_ss!(X::Op,Y::Op,ret::Op,HFobj::HamiltonianNormalOrdered,Chan2bD::chan2bD,PandyaObj::PandyaObject,to) where Op<:Operator
+    # D_ab = (1-na)*(1-nb) - na*nb combines the pp, ph and hh pieces.
+    # For real (anti-)Hermitian X,Y, Y*D*X = hX*hY*transpose(X*D*Y).
+    # Large channels are split into tiles (I,J), I<=J, so that one channel does
+    # not serialize the product: a task forms P_IJ = X[I,:]*D*Y[:,J] and P_JI.
+    hz = X.hermite[1] == Y.hermite[1] ? -1.0 : 1.0
     Chan2b = Chan2bD.Chan2b
-    m2bs = ret.twobody; x2bs = X.twobody; y2bs = Y.twobody
-    Mats_hh = PandyaObj.Mats_hh; Mats_pp = PandyaObj.Mats_pp; Mats_ph = PandyaObj.Mats_ph
-    @inbounds @threads :dynamic for ch in eachindex(Chan2b)
-        tmpMat = PandyaObj.tMat[threadid()]
-        x2 = x2bs[ch]; y2 = y2bs[ch]; z2 = m2bs[ch]
-        tbc = Chan2b[ch]; kets = tbc.kets; nkets = length(kets)        
-        Matpp = Mats_pp[ch]; Mathh = Mats_hh[ch]; Matph = Mats_ph[ch]
-        if haskey(HFobj.modelspace.spaces.pp,ch) # npp != 0
-            ppidx = HFobj.modelspace.spaces.pp[ch]; npp = length(ppidx)
-            Mpp_1 = @view tmpMat[1:nkets,1:npp]
-            Mpp_2 = @view tmpMat[1:nkets,npp+1:2*npp]
-            XppR = @view x2[ppidx,:]
-            YppR = @view y2[ppidx,:]
-            Mpp_1 .= @view x2[:,ppidx]; transpose!(Mpp_2,YppR); BLAS.gemm!('N','T', 1.0,Mpp_1,Mpp_2,1.0,z2)
-            Mpp_1 .= @view y2[:,ppidx]; transpose!(Mpp_2,XppR); BLAS.gemm!('N','T',-1.0,Mpp_1,Mpp_2,1.0,z2)
-        end
-        if haskey(HFobj.modelspace.spaces.ph,ch) #nph != 0
-            phidx = HFobj.modelspace.spaces.ph[ch]; nph = length(phidx)        
-            XphR = @view x2[phidx,:]
-            YphR = @view y2[phidx,:]
-            Mph_1 = @view tmpMat[1:nkets,1:nph]
-            Mph_2 = @view tmpMat[1:nkets,nph+1:2*nph]
-            tM1 = @view tmpMat[nkets+1:2*nkets,1:nph]
-            Mph_1 .= @view x2[:,phidx]; transpose!(Mph_2,YphR) ; BLAS.gemm!('N','N',1.0,Mph_1,Matph,0.0,tM1); BLAS.gemm!('N','T', 1.0,tM1,Mph_2,1.0,z2)
-            Mph_1 .= @view y2[:,phidx]; transpose!(Mph_2,XphR) ; BLAS.gemm!('N','N',-1.0,Mph_1,Matph,0.0,tM1); BLAS.gemm!('N','T',1.0,tM1,Mph_2,1.0,z2)
-        end
-        if haskey(HFobj.modelspace.spaces.hh,ch)
-            hhidx = HFobj.modelspace.spaces.hh[ch]; nhh = length(hhidx)
-            XhhR = @view x2[hhidx,:]
-            YhhR = @view y2[hhidx,:]
-            Mhh_1 = @view tmpMat[1:nkets,1:nhh]
-            Mhh_2 = @view tmpMat[1:nkets,nhh+1:2*nhh]
-            tM = @view tmpMat[nkets+1:2*nkets,1:nhh]
-            Mhh_1 .= @view x2[:,hhidx]; transpose!(Mhh_2,YhhR) ; BLAS.gemm!('N','N',-1.0,Mhh_1,Mathh-Matpp,0.0,tM); BLAS.gemm!('N','T',1.0,tM,Mhh_2,1.0,z2)
-            Mhh_1 .= @view y2[:,hhidx]; transpose!(Mhh_2,XhhR) ; BLAS.gemm!('N','N', 1.0,Mhh_1,Mathh-Matpp,0.0,tM); BLAS.gemm!('N','T',1.0,tM,Mhh_2,1.0,z2)
+    tasks = _pphh_tiles(Chan2b)
+    _foreach_imsrg_task(length(tasks)) do t, slot
+        ch,I0,I1,J0,J1 = tasks[t]
+        n = Chan2b[ch].nkets
+        nab,nbar = PandyaObj.vecs_nab[ch],PandyaObj.vecs_nab_bar[ch]
+        x = X.twobody[ch]; y = Y.twobody[ch]; z = ret.twobody[ch]
+        buf = vec(PandyaObj.tMat[slot])
+        bi = I1-I0+1; bj = J1-J0+1
+        YJ = reshape(view(buf,1:n*bj),n,bj)
+        PIJ = reshape(view(buf,n*bj+1:n*bj+bi*bj),bi,bj)
+        @inbounds for c in 1:bj, a in 1:n; YJ[a,c] = (nbar[a]-nab[a])*y[a,J0+c-1]; end
+        BLAS.gemm!('N','N',1.0,view(x,I0:I1,:),YJ,0.0,PIJ)
+        if I0 == J0
+            @inbounds for j in 1:bj
+                @simd for i in 1:bi
+                    z[I0+i-1,J0+j-1] += PIJ[i,j] + hz*PIJ[j,i]
+                end
+            end
+        else
+            off = n*bj+bi*bj
+            YI = reshape(view(buf,off+1:off+n*bi),n,bi)
+            PJI = reshape(view(buf,off+n*bi+1:off+n*bi+bj*bi),bj,bi)
+            @inbounds for c in 1:bi, a in 1:n; YI[a,c] = (nbar[a]-nab[a])*y[a,I0+c-1]; end
+            BLAS.gemm!('N','N',1.0,view(x,J0:J1,:),YI,0.0,PJI)
+            @inbounds for j in 1:bj
+                @simd for i in 1:bi
+                    z[I0+i-1,J0+j-1] += PIJ[i,j] + hz*PJI[j,i]
+                end
+            end
+            @inbounds for j in 1:bi
+                @simd for i in 1:bj
+                    z[J0+i-1,I0+j-1] += PJI[i,j] + hz*PIJ[j,i]
+                end
+            end
         end
     end
     return nothing
+end
+const _PPHH_TILE = Ref(512)
+# (channel, rows I0:I1, columns J0:J1) with I0<=J0, largest work first.
+function _pphh_tiles(Chan2b)
+    tasks = NTuple{5,Int}[]; cost = Float64[]
+    b = _PPHH_TILE[]
+    for (ch,tbc) in enumerate(Chan2b)
+        n = tbc.nkets
+        n == 0 && continue
+        starts = 1:b:n
+        for (p,I0) in enumerate(starts), J0 in starts[p:end]
+            I1 = min(I0+b-1,n); J1 = min(J0+b-1,n)
+            push!(tasks,(ch,I0,I1,J0,J1)); push!(cost,n*(I1-I0+1)*(J1-J0+1)*(I0==J0 ? 1 : 2))
+        end
+    end
+    return tasks[sortperm(cost;rev=true)]
 end
 
